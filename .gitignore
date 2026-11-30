@@ -11,3 +11,5 @@ logs/train*
 data/
 genecad_result/
 /.idea
+scratch/
+scripts_run/

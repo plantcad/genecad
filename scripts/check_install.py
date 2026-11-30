@@ -9,8 +9,8 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-import triton
-import triton.language as tl
+import triton  # pyrefly: ignore[import-error]
+import triton.language as tl  # pyrefly: ignore[import-error]
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
