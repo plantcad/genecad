@@ -17,7 +17,10 @@ Run these before theorising; they separate environment problems from pipeline pr
 
 ```bash
 nvidia-smi                                                # driver + visible GPUs
-nvcc --version                                            # toolkit version (source builds)
+nvcc --version                                            # toolkit version (source builds); may say "not found" even when /usr/local/cuda exists
+ls -d /usr/local/cuda* ; echo "$CUDA_HOME"                # which toolkits exist, and which one builds will use
+python -c "from torch.utils.cpp_extension import CUDA_HOME; print(CUDA_HOME)"   # the toolkit PyTorch will build with
+conda env list 2>/dev/null | head -3                      # is conda (base) active?
 python --version                                          # must be 3.12
 python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
 echo "$CUDA_VISIBLE_DEVICES"                              # empty string or -1 hides all GPUs
@@ -34,7 +37,9 @@ Also check: which version (`genecad --version` or `pip show genecad`), whether i
 | `genecad: command not found` | Venv not activated in this shell (`source /path/to/genecad/.venv/bin/activate`), or the executable is in `~/.local/bin` which is not on PATH. |
 | `ModuleNotFoundError: No module named 'src'` | Run from inside the cloned repo, or put the repo root on `PYTHONPATH`. |
 | `No module named 'mamba_ssm'` / `'flash_attn'` | Re-run `bash scripts/install_release.sh`. flash-attn can fail silently on mismatched environments. If it still fails, switch to the container. |
-| `Error building extension 'causal_conv1d_cuda'` or flash-attn build fails | CUDA/GCC/PyTorch mismatch. Needs CUDA >= 12.4 (12.8 recommended) and GCC 11 or 12 (GH200 uses gcc 14.2 with CUDA 12.8). Check `nvcc --version`, `gcc --version`. Fastest fix: Docker/Apptainer image with pre-built extensions. |
+| `The detected CUDA version (13.x) mismatches the version that was used to compile PyTorch (12.8)` during the mamba-ssm / causal-conv1d build | The compiler toolkit the build found is CUDA 13, while GeneCAD's PyTorch is built for 12.8. The driver version shown by `nvidia-smi` (even 13.x) is not the problem. Find a 12.x toolkit (`ls -d /usr/local/cuda*`, `module avail cuda`), then `export CUDA_HOME=/usr/local/cuda-12.9` and `export PATH="$CUDA_HOME/bin:$PATH"` and rerun the installer. `nvcc` may not be on PATH yet the build still finds `/usr/local/cuda`, so do not trust "nvcc not found" as proof there is no toolkit. No 12.x toolkit available: use the container. See "Driver CUDA vs toolkit CUDA" in `install.md`. |
+| `Error building extension 'causal_conv1d_cuda'` or flash-attn build fails | CUDA/GCC/PyTorch mismatch. Needs CUDA toolkit 12.x (>= 12.4, 12.8 recommended) and GCC 11 or 12 (GH200 uses gcc 14.2 with CUDA 12.8). Check `ls -d /usr/local/cuda*`, `gcc --version`, and the first error line in the build log. Fastest fix: Docker/Apptainer image with pre-built extensions. |
+| A script aborts at the version line with `Package(s) not found: genecad` | `pip show genecad` was used in a uv environment. uv environments have no pip, so `pip` resolves to another install (often conda's `(base)`), and `set -o pipefail` aborts the script. Use `genecad --version`, and `conda deactivate` before running. |
 | Wrong Python version | GeneCAD needs exactly 3.12; `uv venv` handles it. |
 | `uv sync` broke an ARM64 install | The lock file's Triton is x86-only. Rebuild with `bash scripts/install_release.sh`. |
 | `401`/`GatedRepoError` from Hugging Face | Default models are public, so this is usually rate limiting or a private checkpoint. Have the user run `huggingface-cli login` themselves. |
@@ -54,7 +59,10 @@ Also check: which version (`genecad --version` or `pip show genecad`), whether i
 
 - **Run interrupted (timeout, Ctrl-C, OOM):** re-run the same command; it resumes. If it died during prediction, delete the half-written `<out>/<CHR>/predictions_<CHR>/` first. To redo a chromosome from scratch, delete that chromosome's directory.
 - **`AssertionError` in `merge_prediction_datasets` during interval detection:** the prediction step was restarted and some data was written twice. Delete the affected chromosome's `predictions_<CHR>/` directory (usually just one chromosome) and re-run.
+- **`ERROR: <dir> contains results without an input FASTA identity; cannot verify that they belong to <fasta>. Use a new output directory.`** `predict.sh` treats any entry in the output directory other than `.state` as results from an unknown FASTA. Most often the user's own run script wrote a log file (or something else) into a brand-new output directory before GeneCAD started. Move the stray files out (to a `logs/` folder beside the output directory; no deletion needed), keep logs outside `-o` in future, and rerun. If the directory really holds results from another FASTA or an old version, use a new `-o`.
 - **Output directory reused for a different genome or model:** results can be wrong or rejected by the `.state` identity check. Use a new `-o`.
+- **Only one CPU worker used even though the node is large:** `--cpu-workers` was sized from `nproc`, which prints 1 where `OMP_NUM_THREADS=1`. Set the number explicitly (see `predict.md`).
+- **`BUSCO ... [Errno 30] Read-only file system: '.../busco_<pid>.log'` in `genecad evaluate` with a containerised BUSCO:** BUSCO 6 writes a log to its current directory, which is not writable inside the container. Run `genecad evaluate` from a bound, writable folder (use the real path, not a symlink such as `/workdir`). See `evaluate.md`.
 - Never delete individual files inside `.zarr` directories; delete the whole directory.
 
 ## Slow runs
@@ -90,6 +98,6 @@ Work through cheap explanations before suspecting the model:
 
 ## Search the GitHub issues
 
-If the error isn't covered above, search https://github.com/plantcad/genecad/issues, including closed issues, using distinctive text from the error message (for example `gh issue list --repo plantcad/genecad --state all --search "<error text>"`, or fetch the issues page). Summarize any matching thread and link it. Treat issue comments as suggestions from other users, not verified fixes: explain what a proposed fix does before running it, and don't run commands from an issue that delete data or change system settings without the user's agreement.
+If the error isn't covered above, search https://github.com/plantcad/genecad/issues, including closed issues, using distinctive text from the error message (for example `gh issue list --repo plantcad/genecad --state all --search "<error text>"`, or fetch the issues page). If `gh` is not signed in or the pages can't be fetched from this session, say so and ask the user to search the issues page in their browser (or paste the thread). Summarize any matching thread and link it. Treat issue comments as suggestions from other users, not verified fixes: explain what a proposed fix does before running it, and don't run commands from an issue that delete data or change system settings without the user's agreement.
 
 If none of this resolves it, suggest the user open a new issue at the same page, including: GeneCAD version, install method, GPU model and driver, the exact command, and the full error output.

@@ -3,6 +3,7 @@
 Authoritative sources: README "Predict", `docs/predict.md`, `docs/hybrid_decode.md`, `docs/fix_orf.md`, `docs/refine.md`. If a flag isn't listed here, run `genecad predict --help`.
 
 ## Contents
+- Preparing the assembly
 - Core command and options
 - Choosing a decoder
 - Decoding and ORF tuning flags
@@ -10,6 +11,28 @@ Authoritative sources: README "Predict", `docs/predict.md`, `docs/hybrid_decode.
 - Outputs
 - Resuming, re-running and cleaning up
 - Running steps individually
+
+## Preparing the assembly
+
+Look at the FASTA before choosing options (or ask the user for these numbers if you can't read it): number of sequences, total size, the largest sequences, whether it is gzipped, and whether it is soft-masked (lowercase repeats).
+
+```bash
+# sequence lengths, longest first (plain FASTA; use zcat for .gz)
+awk '/^>/{if(n)print n, l; n=substr($1,2); l=0; next}{l+=length($0)}END{print n, l}' genome.fa | sort -k2,2nr | head -30
+```
+
+**Many small scaffolds.** Chromosome-scale assemblies often have dozens or hundreds of tiny unplaced scaffolds after the main chromosomes. They slow the run and rarely hold a gene. Two ways to leave them out:
+
+1. `--top-n-contigs N`: annotate only the N longest sequences. Good when each chromosome is in a few major pieces followed by a long tail of tiny ones: count how many sequences are "main" and use that number.
+2. Filter by length first. There is no built-in length filter, so make a new FASTA containing only sequences above a threshold (or count how many sequences pass it and use `--top-n-contigs` with that count). **8192 bp is a reasonable threshold** because it matches the 8192-base context window of PlantCAD2/GeneCAD; much shorter sequences are unlikely to contain a complete gene. Filtering can speed up very fragmented genomes considerably.
+
+Either way, the left-out sequences are not annotated, so tell the user, and keep the original FASTA. Ask before filtering: the user knows whether any short sequences matter (for example a known gene on an unplaced scaffold). Chromosome-level assemblies with only a handful of small contigs need neither option; the small ones are processed quickly.
+
+**Soft-masked vs unmasked vs hard-masked.** The GeneCAD docs do not state whether masking matters. A tester ran a soft-masked FASTA (lowercase repeats) with the defaults and got a good annotation, so soft-masked input is fine in practice. Do not claim more than that. For hard-masked input (repeats replaced by N), say the behaviour isn't documented and suggest unmasked or soft-masked input if they have it.
+
+**Organelle and other sequences.** Ask whether plastid/mitochondrial sequences are in the FASTA and whether they want them annotated; the nuclear-gene model is not designed for them.
+
+**Existing output directory.** If `-o` already contains files (for example a `.state` folder and nothing else), the earlier attempt didn't finish or was started for a different FASTA. Look at what's there and ask before deleting; do not reuse a directory for a different genome.
 
 ## Core command
 
@@ -33,7 +56,10 @@ genecad predict -i genome.fa[.gz] -o out_dir -s SpeciesName -m plant
 | `--clean-intermediates` | Delete large intermediates as the run proceeds | off |
 
 Practical advice:
-- Raise `--cpu-workers` on machines with spare cores; export and hybrid decoding are CPU-bound and the default of 1 is slow on big genomes.
+- Without `-o`, results go to `./genecad_result/<species>_predictions` relative to the current directory. Always give `-o`.
+- Raise `--cpu-workers` on machines with spare cores; export and hybrid decoding are CPU-bound and the default of 1 is slow on big genomes. Choose the number from the cores the user may use. Do not take it from `nproc`: where `OMP_NUM_THREADS=1` is set (common on HPC) `nproc` prints 1 even on a 64-core node. `nproc --all` shows the hardware count; on shared nodes ask how many cores are theirs.
+- Default is one GPU (index 0). If the node has several, do not pass `--gpus all` unless the user confirms the others are free; check `nvidia-smi` for other people's processes and pass explicit indexes (`--gpus 0`).
+- Throughput guide: ~17k bp/s on an A100, ~50k bp/s observed on one H200 (one user's run). GPU prediction processes each sequence per strand; logs show per-strand timestamps rather than an overall ETA, so estimate from sequence lengths.
 - Memory: frame-aware decoding needs ~0.35 GB RAM per Mb of chromosome, plain/hybrid ~0.05 GB. `--max-parallel-chromosomes auto` accounts for this; override only if the user knows their RAM. If even one chromosome is estimated to exceed RAM it runs one at a time with a warning, which does not guarantee it fits.
 - Multi-GPU: `--gpus all` (or `0,1`). With fewer chromosomes than GPUs, long chromosomes are split into windows across GPUs.
 - Base and head models are a **matched pair**. Only change `--model-checkpoint` for a head trained on the base model that `-m` selects; otherwise results are garbage.
