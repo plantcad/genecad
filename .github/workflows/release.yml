@@ -27,11 +27,20 @@ jobs:
       - name: Build package
         run: uv build
 
+      # Zip the Claude skill for download. Claude expects the skill folder
+      # (containing SKILL.md) at the root of the zip.
+      - name: Package Claude skill
+        run: |
+          mkdir -p dist
+          cd .claude/skills
+          zip -r ../../dist/genecad-skill.zip genecad -x '*.DS_Store'
+
       - name: Create GitHub Release and upload assets
         uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/*.whl
             dist/*.tar.gz
+            dist/genecad-skill.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
