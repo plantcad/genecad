@@ -47,6 +47,7 @@ v0.1.0 or earlier, we recommend installing the latest version and re-running all
 
 ## Table of Contents
 * [Quick Start](#quick-start)
+* [GeneCAD Skill](#genecad-skill)
 * [Available Models](#available-models)
 * [Advanced Usage](#advanced-usage)
   * [Train](#train)
@@ -186,6 +187,25 @@ genecad evaluate \
   --fasta /path/to/genome.fa \
   --output report.txt
 ```
+
+---
+
+## GeneCAD Skill
+
+As of release 0.7.1, GeneCAD documentation includes a skill for use with AI agents. Skills can
+reduce token usage and improve the consistency of an agent's performance on specific tasks.
+
+The GeneCAD skill was designed to assist users with installation, prediction, and evaluation. It
+does not currently cover model training.
+
+The skill can be downloaded in .zip format from the release page, or view the
+source files in [.claude/skills/genecad](./claude/skills/genecad).
+
+> [!TIP]
+> While the GeneCAD skill was designed for use with Anthropic Claude, it may
+> also be used with other agents. Performance may vary between agents. See
+> your agent's documentation for instructions for adding a new skill to your model.
+
 
 ---
 
