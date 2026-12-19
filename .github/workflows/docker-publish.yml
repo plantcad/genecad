@@ -37,8 +37,19 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-latest
+            gpu_arch: default
+            suffix: ""
           - arch: arm64
             runner: ubuntu-24.04-arm
+            gpu_arch: default
+            suffix: ""
+          # Blackwell GPUs (sm_100/sm_120) need a separate dependency set, so
+          # they get their own `-blackwell` tags rather than a platform of the
+          # shared manifest.
+          - arch: amd64
+            runner: ubuntu-latest
+            gpu_arch: blackwell
+            suffix: "-blackwell"
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -62,9 +73,10 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:build-${{ github.sha }}-${{ matrix.arch }}
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=registry,ref={0}/{1}:buildcache-{2},mode=min', env.REGISTRY, env.IMAGE_NAME, matrix.arch) || '' }}
+          build-args: GENECAD_GPU_ARCH=${{ matrix.gpu_arch }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:build-${{ github.sha }}-${{ matrix.arch }}${{ matrix.suffix }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}${{ matrix.suffix }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=registry,ref={0}/{1}:buildcache-{2}{3},mode=min', env.REGISTRY, env.IMAGE_NAME, matrix.arch, matrix.suffix) || '' }}
 
   publish:
     needs: build
@@ -88,6 +100,16 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=ref,event=branch
+      - uses: docker/metadata-action@v5
+        id: meta-blackwell
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            suffix=-blackwell,onlatest=true
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=ref,event=branch
       - name: Publish multi-platform tags
         env:
           TAGS_JSON: ${{ steps.meta.outputs.json }}
@@ -97,3 +119,12 @@ jobs:
           while IFS= read -r tag; do args+=(--tag "$tag"); done < <(jq -r '.tags[]' <<< "$TAGS_JSON")
           docker buildx imagetools create "${args[@]}" \
             "$IMAGE:build-$GITHUB_SHA-amd64" "$IMAGE:build-$GITHUB_SHA-arm64"
+      - name: Publish Blackwell tags
+        env:
+          TAGS_JSON: ${{ steps.meta-blackwell.outputs.json }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          args=()
+          while IFS= read -r tag; do args+=(--tag "$tag"); done < <(jq -r '.tags[]' <<< "$TAGS_JSON")
+          docker buildx imagetools create "${args[@]}" \
+            "$IMAGE:build-$GITHUB_SHA-amd64-blackwell"
