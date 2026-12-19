@@ -51,6 +51,22 @@ mamba = [
   "causal-conv1d==1.5.0.post8",
   "mamba-ssm==2.2.4",
 ]
+# Blackwell (compute capability 10.0/12.0, e.g. B200, RTX PRO 6000). The pinned
+# mamba-ssm and causal-conv1d releases above have no sm_100/sm_120 kernels and
+# ship no PTX, so they cannot be JIT-compiled for those GPUs either. Their newer
+# releases publish prebuilt wheels that cover both, built against PyTorch 2.9;
+# the whole torch stack moves with them. `scripts/install_release.sh` picks the
+# matching set from the GPU's compute capability.
+torch-blackwell = [
+  "torch==2.9.1",
+  "lightning~=2.5.1",
+  "torchmetrics~=1.7.0",
+  "flash-attn>=2.8.3",
+]
+mamba-blackwell = [
+  "causal-conv1d==1.6.2.post1",
+  "mamba-ssm==2.3.2.post1",
+]
 
 [project.scripts]
 genecad = "src.cli:main"
@@ -66,9 +82,17 @@ packages = ["src"]
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
 
-# Force build from source for mamba and causal-conv1d
-mamba-ssm = { git = "https://github.com/state-spaces/mamba", tag = "v2.2.4" }
-causal-conv1d = { git = "https://github.com/Dao-AILab/causal-conv1d", tag = "v1.5.0.post8" }
+# Force build from source for mamba and causal-conv1d, except on Blackwell,
+# where the prebuilt wheels are the only ones carrying sm_100/sm_120 kernels.
+mamba-ssm = [
+  { git = "https://github.com/state-spaces/mamba", tag = "v2.2.4", extra = "mamba" },
+  { url = "https://github.com/state-spaces/mamba/releases/download/v2.3.2.post1/mamba_ssm-2.3.2.post1+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", extra = "mamba-blackwell" },
+]
+causal-conv1d = [
+  { git = "https://github.com/Dao-AILab/causal-conv1d", tag = "v1.5.0.post8", extra = "mamba" },
+  { url = "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.6.2.post1/causal_conv1d-1.6.2.post1+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", extra = "mamba-blackwell" },
+]
+flash-attn = { url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", extra = "torch-blackwell" }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
@@ -77,6 +101,17 @@ explicit = true
 
 [tool.uv]
 no-build-isolation-package = ["mamba-ssm", "causal-conv1d", "flash-attn"]
+# The Blackwell wheels are built against PyTorch 2.9 and Triton 3.5, the stock
+# pins against 2.7.1 and Triton 3.3.1, so no extra from one set can be resolved
+# together with one from the other. The two Blackwell extras go together.
+conflicts = [
+  [{ extra = "torch" }, { extra = "torch-blackwell" }],
+  [{ extra = "torch" }, { extra = "mamba-blackwell" }],
+  [{ extra = "test" }, { extra = "torch-blackwell" }],
+  [{ extra = "test" }, { extra = "mamba-blackwell" }],
+  [{ extra = "mamba" }, { extra = "torch-blackwell" }],
+  [{ extra = "mamba" }, { extra = "mamba-blackwell" }],
+]
 
 [[tool.uv.dependency-metadata]]
 name = "mamba-ssm"

@@ -22,6 +22,9 @@ def installer_commands(tmp_path):
     uv = commands / "uv"
     uv.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$TEST_UV_LOG"\n')
     uv.chmod(0o755)
+    nvidia_smi = commands / "nvidia-smi"
+    nvidia_smi.write_text('#!/bin/bash\necho "$TEST_COMPUTE_CAP"\n')
+    nvidia_smi.chmod(0o755)
     nvcc = commands / "nvcc"
     nvcc.write_text(
         '#!/bin/bash\necho "Cuda compilation tools, release 12.8, V12.8.93"\n'
@@ -31,6 +34,7 @@ def installer_commands(tmp_path):
         **os.environ,
         "PATH": f"{commands}:{os.environ['PATH']}",
         "TEST_UV_LOG": str(tmp_path / "uv.log"),
+        "TEST_COMPUTE_CAP": "9.0",
     }
     environment.pop("CUDA_HOME", None)
     return tmp_path, environment
@@ -55,7 +59,7 @@ def test_arm_release_installer_routes_help_without_installing(installer_commands
 def test_x86_release_installer_keeps_release_and_mamba_installation(installer_commands):
     root, environment = installer_commands
     environment.update(TEST_ARCH="x86_64", GENECAD_VERSION="0.7.0")
-    subprocess.run(
+    result = subprocess.run(
         ["bash", str(SCRIPTS / "install_release.sh")],
         cwd=root,
         env=environment,
@@ -63,6 +67,7 @@ def test_x86_release_installer_keeps_release_and_mamba_installation(installer_co
         capture_output=True,
         check=True,
     )
+    assert "GPU architecture: default" in result.stdout
     commands = (root / "uv.log").read_text().splitlines()
     assert len(commands) == 2
     assert (
@@ -73,6 +78,49 @@ def test_x86_release_installer_keeps_release_and_mamba_installation(installer_co
     assert "--no-build-isolation" in commands[1]
     assert "mamba@v2.2.4" in commands[1]
     assert "causal-conv1d@v1.5.0.post8" in commands[1]
+
+
+def test_blackwell_release_installer_uses_prebuilt_wheels(installer_commands):
+    root, environment = installer_commands
+    environment.update(
+        TEST_ARCH="x86_64", TEST_COMPUTE_CAP="12.0", GENECAD_VERSION="0.7.0"
+    )
+    result = subprocess.run(
+        ["bash", str(SCRIPTS / "install_release.sh")],
+        cwd=root,
+        env=environment,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "GPU architecture: blackwell (compute capability 12.0)" in result.stdout
+    # Nothing is compiled, so no CUDA toolkit is selected.
+    assert "Using CUDA toolkit" not in result.stdout
+    commands = (root / "uv.log").read_text().splitlines()
+    assert len(commands) == 2
+    # The released wheel predates the `torch-blackwell` extra, so the installer
+    # names its contents; the extras in pyproject.toml must stay in step.
+    assert "genecad[torch] @" not in commands[0]
+    assert "torch==2.9.1" in commands[0]
+    assert "flash_attn-2.8.3+cu12torch2.9" in commands[0]
+    assert "transformers<5" in commands[0]
+    assert "mamba_ssm-2.3.2.post1+cu12torch2.9" in commands[1]
+    assert "causal_conv1d-1.6.2.post1+cu12torch2.9" in commands[1]
+
+
+def test_release_installer_rejects_unknown_gpu_architecture(installer_commands):
+    root, environment = installer_commands
+    environment.update(TEST_ARCH="x86_64", GENECAD_GPU_ARCH="hopper")
+    result = subprocess.run(
+        ["bash", str(SCRIPTS / "install_release.sh")],
+        cwd=root,
+        env=environment,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 2
+    assert "GENECAD_GPU_ARCH" in result.stderr
+    assert not (root / "uv.log").exists()
 
 
 def test_x86_release_installer_stops_on_old_glibc(installer_commands):
