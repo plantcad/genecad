@@ -73,9 +73,9 @@ The installer selects native dependencies for the host architecture.
 | Requirement  | Minimum             | Recommended   | Notes                                                                  |
 |--------------|---------------------|---------------|------------------------------------------------------------------------|
 | OS           | Linux x86-64 or ARM64 | —           | See [GH200 setup](docs/tacc_vista.md) for ARM64 requirements             |
-| GPU          | NVIDIA Ampere/Ada/Hopper, ≥ 16 GB VRAM | A100 / H100 | e.g. RTX 3090/4090, RTX A6000 or RTX 6000 Ada. Older architectures (Turing, e.g. Quadro RTX 6000, T4; Volta, e.g. V100) are not supported (untested; the models run in bfloat16). FlashAttention 2 is installed automatically and must be importable, because the PlantCAD2 backbone code imports it. The GeneCAD head uses it on Ampere or newer GPUs and otherwise PyTorch SDPA attention (slower, results differ only by bfloat16 rounding; force it with `GENECAD_ATTENTION=sdpa`) |
-| CUDA         | 12.4                | 12.8          | Must match PyTorch 2.7.1 build                                         |
-| CUDA toolkit | 12.x (`nvcc`)       | 12.8          | Needed once at install to compile mamba-ssm/causal-conv1d; CUDA 13 is not supported. Not needed for containers |
+| GPU          | NVIDIA Ampere/Ada/Hopper/Blackwell, ≥ 16 GB VRAM | A100 / H100 | e.g. RTX 3090/4090, RTX A6000 or RTX 6000 Ada. Blackwell (B200/GB200, RTX PRO 6000) needs the installation below, which selects newer PyTorch and Mamba builds for it. Older architectures (Turing, e.g. Quadro RTX 6000, T4; Volta, e.g. V100) are not supported (untested; the models run in bfloat16). FlashAttention 2 is installed automatically and must be importable, because the PlantCAD2 backbone code imports it. The GeneCAD head uses it on Ampere or newer GPUs and otherwise PyTorch SDPA attention (slower, results differ only by bfloat16 rounding; force it with `GENECAD_ATTENTION=sdpa`) |
+| CUDA         | 12.4                | 12.8          | Must match the PyTorch build: 2.7.1, or 2.9.1 on Blackwell              |
+| CUDA toolkit | 12.x (`nvcc`)       | 12.8          | Needed once at install to compile mamba-ssm/causal-conv1d; CUDA 13 is not supported. Not needed for containers, or on Blackwell, where prebuilt wheels are used |
 | glibc        | 2.32                | —             | e.g. Ubuntu ≥ 22.04, RHEL/Rocky ≥ 9. Older systems (RHEL/Rocky 8): use the container image |
 | Python       | 3.12                | 3.12          | Managed automatically by `uv`                                          |
 | Disk         | ~20 GB free         | —             | Model weights cached in `~/.cache/huggingface`                         |
@@ -116,6 +116,15 @@ Docker/Singularity/Apptainer container images are available and may be useful wh
 **GH200 / ARM64:** load CUDA 12.8 and a compatible C++ compiler, then use the
 same installation command below. The first run compiles native CUDA extensions;
 subsequent installations reuse cached wheels. See [GH200 setup](docs/tacc_vista.md).
+
+**Blackwell (B200, RTX PRO 6000):** use the same installation command below;
+the installer reads the GPU's compute capability and installs PyTorch 2.9.1 with
+prebuilt mamba-ssm and causal-conv1d wheels, which are the ones carrying sm_100
+and sm_120 kernels. No CUDA toolkit is needed. Override the detection with
+`GENECAD_GPU_ARCH=blackwell` or `=default`; when installing from a source
+checkout with `uv sync`, select the `torch-blackwell` and `mamba-blackwell`
+extras instead of `torch` and `mamba`, or use the `-blackwell` container tags.
+Those wheels are x86-64 only; ARM Blackwell (GB200) is untested.
 
 > [!IMPORTANT]
 > Run installation and inference on an allocated GPU node when using an HPC.

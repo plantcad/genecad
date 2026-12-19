@@ -1,4 +1,7 @@
 ARG TARGETARCH
+# Blackwell GPUs need the newer Mamba builds; see pyproject.toml. The venv built
+# below carries its own PyTorch either way, so the base image is unchanged.
+ARG GENECAD_GPU_ARCH=default
 FROM pytorch/pytorch:2.7.1-cuda12.8-cudnn9-devel AS base-amd64
 FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04 AS base-arm64
 FROM base-${TARGETARCH} AS runtime
@@ -26,10 +29,15 @@ COPY src ./src
 RUN chmod -R a+rX /build
 
 # Install dependencies
+ARG GENECAD_GPU_ARCH
 RUN if [ "$(uname -m)" = aarch64 ]; then \
       GENECAD_WHEEL_DIR=/tmp/genecad-wheels bash scripts/install_release.sh --skip-gpu-check; \
-    else \
+    elif [ "${GENECAD_GPU_ARCH}" = blackwell ]; then \
+      uv sync --extra torch-blackwell --extra mamba-blackwell; \
+    elif [ "${GENECAD_GPU_ARCH}" = default ]; then \
       uv sync --extra torch --extra mamba; \
+    else \
+      echo "GENECAD_GPU_ARCH must be 'default' or 'blackwell'" >&2; exit 2; \
     fi && rm -rf /tmp/uv-cache /tmp/genecad-wheels /root/.cache
 
 # Create entrypoint script to source environment and add

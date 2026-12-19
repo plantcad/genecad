@@ -30,6 +30,8 @@ git clone https://github.com/plantcad/genecad && cd genecad
 # mamba and causal-conv1d build from source — this can take 3–30 minutes
 # Linux x86-64
 uv sync --extra torch --extra mamba
+# Linux x86-64, Blackwell GPU (B200, RTX PRO 6000): prebuilt wheels, no compiling
+# uv sync --extra torch-blackwell --extra mamba-blackwell
 # Linux ARM64 / GH200 (uv.lock still references an x86-only Triton wheel)
 # bash scripts/install_release.sh
 
@@ -38,6 +40,14 @@ source .venv/bin/activate
 ```
 
 PyTorch is pinned to 2.7.1 (CUDA 12.8) to ensure compatibility with `mamba` (2.2.4) and `causal-conv1d` (1.5.0.post8). Newer combinations may work but are not officially tested.
+
+Those two builds contain sm_90 kernels and no PTX, so they cannot run on
+Blackwell GPUs at all. The `torch-blackwell` and `mamba-blackwell` extras take
+PyTorch 2.9.1 with the prebuilt `mamba-ssm` 2.3.2.post1 and `causal-conv1d`
+1.6.2.post1 wheels, which do carry sm_100 and sm_120. They cannot be combined
+with `torch`, `test` or `mamba`; `uv` reports a conflict if you try. ARM
+Blackwell (GB200) has no prebuilt wheels and is untested; see
+[GH200 setup](tacc_vista.md).
 
 `mamba` and `causal-conv1d` build from source without build isolation for reliability. To cache the built wheels and speed up future installs, add these entries to `pyproject.toml`:
 
@@ -61,6 +71,11 @@ Check available platforms with:
 ```bash
 docker manifest inspect ghcr.io/plantcad/genecad_v1:latest
 ```
+
+On a Blackwell GPU use the `-blackwell` tags instead, e.g.
+`ghcr.io/plantcad/genecad_v1:latest-blackwell`. They hold the same source with
+the dependency set above, and are `linux/amd64` only. The commands below work
+with either tag.
 
 Source code is **mounted at run time**, so changes you make to the cloned repository
 take effect immediately — no rebuild needed.
