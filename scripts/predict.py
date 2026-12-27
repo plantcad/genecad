@@ -14,6 +14,11 @@ import json
 from src.atomic_io import atomic_output_path
 from src.config import WINDOW_SIZE
 from src.sequence import (
+    CONTENT_MAX_GAP,
+    CONTENT_MIN_GAP,
+    content_anchor_candidates,
+    content_anchors,
+    create_anchor_index_windows,
     create_sequence_windows,
     create_index_windows,
 )
@@ -455,6 +460,28 @@ def _predict_window_batch(
     return result
 
 
+def base_token_ids(tokenizer: AutoTokenizer) -> tuple[int, ...]:
+    """Token ids of the four bases, for deciding which K-mers may host an anchor.
+
+    Tokenizers in this family differ in case (PlantCAD2 uses "A".."T", some others "a".."t") and in
+    where the ids sit, so look the letters up rather than assuming. Anything else -- unknown bases,
+    padding, specials -- is left out, so anchors never land in a run of Ns.
+    """
+    vocab = tokenizer.get_vocab()
+    ids = []
+    for base in ("a", "c", "g", "t"):
+        for spelling in (base.upper(), base):
+            if spelling in vocab:
+                ids.append(vocab[spelling])
+                break
+        else:
+            raise ValueError(
+                f"tokenizer has no token for base {base!r}; cannot place content-defined "
+                f"window anchors. Vocabulary: {sorted(vocab)}"
+            )
+    return tuple(sorted(ids))
+
+
 @torch.inference_mode()
 def _create_predictions(
     ds: xr.Dataset,
@@ -471,6 +498,9 @@ def _create_predictions(
     stride: int,
     device: str,
     tqdm_position: int | None,
+    content_windows: bool = False,
+    content_min_gap: int = CONTENT_MIN_GAP,
+    content_max_gap: int = CONTENT_MAX_GAP,
 ) -> int:
     """Generate token and feature predictions in strided windows.
 
@@ -569,16 +599,42 @@ def _create_predictions(
             sequence_coordinates = flip(sequence_coordinates)
 
         # Generate window batches lazily; the padded strand remains in RAM.
-        padded_length = (
-            (len(sequence_input_ids) + window_size - 1) // window_size
-        ) * window_size
-        bounds = create_index_windows(padded_length, window_size, stride)
+        if content_windows:
+            # Anchor the grid to the sequence itself, so the window covering a stretch of DNA does
+            # not depend on where that stretch sits. Each strand is anchored separately because the
+            # negative strand has already been flipped above.
+            base_ids = base_token_ids(tokenizer)
+            candidates = content_anchor_candidates(sequence_input_ids, valid_ids=base_ids)
+            anchors = content_anchors(
+                candidates,
+                len(sequence_input_ids),
+                min_gap=content_min_gap,
+                max_gap=content_max_gap,
+            )
+            bounds = create_anchor_index_windows(
+                anchors, len(sequence_input_ids), window_size
+            )
+            logger.info(
+                "Content-defined windows: %d anchors, mean gap %.0f bp "
+                "(%d candidates, min_gap=%d, max_gap=%d)",
+                len(anchors),
+                np.diff(np.append(anchors, len(sequence_input_ids))).mean(),
+                len(candidates),
+                content_min_gap,
+                content_max_gap,
+            )
+        else:
+            padded_length = (
+                (len(sequence_input_ids) + window_size - 1) // window_size
+            ) * window_size
+            bounds = create_index_windows(padded_length, window_size, stride)
         total_windows = int(np.count_nonzero(bounds[:, 2] < len(sequence_input_ids)))
         windows = create_sequence_windows(
             sequence_input_ids,
             window_size=window_size,
             stride=stride,
             pad_value=pad_value,
+            windows=bounds if content_windows else None,
         )
         batches = pending_batches(
             windows,
@@ -774,6 +830,9 @@ def create_predictions(
     tqdm_position: int | None,
     show_dynamo_errors: bool,
     batch_size_cache: str | None = None,
+    content_windows: bool = False,
+    content_min_gap: int = CONTENT_MIN_GAP,
+    content_max_gap: int = CONTENT_MAX_GAP,
 ):
     """Run the inference pipeline to generate logits for each genomic strand.
 
@@ -913,6 +972,15 @@ def create_predictions(
                                 "window_size": window_size,
                                 "stride": stride,
                                 "dtype": dtype,
+                                **(
+                                    {
+                                        "content_windows": True,
+                                        "content_min_gap": content_min_gap,
+                                        "content_max_gap": content_max_gap,
+                                    }
+                                    if content_windows
+                                    else {}
+                                ),
                                 "torch": torch.__version__,
                             }
                             # Runs started by earlier versions hashed the input bytes.
@@ -941,6 +1009,9 @@ def create_predictions(
                         batch_size=batch_size,
                         window_size=window_size,
                         stride=stride,
+                        content_windows=content_windows,
+                        content_min_gap=content_min_gap,
+                        content_max_gap=content_max_gap,
                         device=device,
                         tqdm_position=tqdm_position,
                     )
@@ -1052,6 +1123,30 @@ def main():
     )
 
     parser.add_argument(
+        "--content-windows",
+        action="store_true",
+        help=(
+            "Anchor prediction windows to sequence content instead of to coordinate 0, so that "
+            "the same DNA is decoded from the same window at any offset. Ignores --stride."
+        ),
+    )
+    parser.add_argument(
+        "--content-min-gap",
+        type=int,
+        default=CONTENT_MIN_GAP,
+        help="Smallest region a content-defined window may decode",
+    )
+    parser.add_argument(
+        "--content-max-gap",
+        type=int,
+        default=CONTENT_MAX_GAP,
+        help=(
+            "Largest region a content-defined window may decode; must leave the margin you want, "
+            "i.e. at most window_size - 2 * margin"
+        ),
+    )
+
+    parser.add_argument(
         "--batch-size",
         type=int,
         default=16,
@@ -1129,6 +1224,9 @@ def main():
             tqdm_position=args.tqdm_position,
             show_dynamo_errors=args.show_dynamo_errors,
             batch_size_cache=args.batch_size_cache,
+            content_windows=args.content_windows,
+            content_min_gap=args.content_min_gap,
+            content_max_gap=args.content_max_gap,
         )
     else:
         warmup_triton(

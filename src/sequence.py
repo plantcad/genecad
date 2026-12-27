@@ -618,8 +618,160 @@ def get_evaluation_interval_metrics(intervals: pd.DataFrame) -> pd.Series:
 # -------------------------------------------------------------------------------------------------
 
 
+# -------------------------------------------------------------------------------------------------
+# Content-defined prediction windows
+# -------------------------------------------------------------------------------------------------
+#
+# The default window grid starts at coordinate 0, so which window a base falls in -- and therefore
+# how it is decoded -- depends on where the sequence starts. Two assemblies of the same genome that
+# differ by an offset disagree on roughly 6% of CDS structures for that reason alone, on sequence
+# that is byte-identical.
+#
+# Anchoring the grid to sequence CONTENT removes that dependence. A position is an anchor when a
+# hash of the K bases starting there has zero in its low bits; the rule is purely local, so the same
+# stretch of DNA gets the same window boundaries at any offset. Only the first window of a sequence
+# is undetermined, because the chain has no earlier anchor to start from; from the first shared
+# anchor on, two offsets agree exactly.
+
+CONTENT_KMER = 16
+CONTENT_HASH_MULTIPLIER = 0x9E3779B97F4A7C15
+CONTENT_MASK_BITS = 12
+# Gaps of 3072-6144 put the margin at 1024-2560, thinner than the 2048 of the coordinate grid.
+# Measured on B73 v5 chr1: exact-CDS 73.92% vs the grid's 73.97%, a difference of -0.05 points
+# (95% CI -1.82 to +1.72), while GPU time falls to 0.805x because the windows are spaced further
+# apart. Gaps of 2048-4096 keep the margin at or above today's 2048 and so need no accuracy
+# argument at all, at 1.161x; both reproduce exactly, so this is purely a cost choice.
+CONTENT_MIN_GAP = 3072
+CONTENT_MAX_GAP = 6144
+
+
+def content_anchor_candidates(
+    tokens: npt.ArrayLike,
+    valid_ids: tuple[int, ...],
+    kmer: int = CONTENT_KMER,
+    mask_bits: int = CONTENT_MASK_BITS,
+    block: int = 1 << 25,
+) -> np.ndarray:
+    """Positions whose K-mer hashes to zero in its low `mask_bits` bits.
+
+    Only K-mers made entirely of `valid_ids` (the four bases) are eligible, so anchors never land
+    inside a run of unknown bases. Computed in blocks to bound peak memory.
+    """
+    if kmer < 1:
+        raise ValueError(f"kmer must be positive, got {kmer=}")
+    if not 1 <= mask_bits <= 32:
+        raise ValueError(f"mask_bits must be in range [1, 32], got {mask_bits=}")
+
+    tokens = np.asarray(tokens)
+    lookup = np.full(int(max(valid_ids)) + 2, 255, np.uint8)
+    for i, token_id in enumerate(sorted(valid_ids)):
+        lookup[token_id] = i
+    codes = np.where(
+        tokens < len(lookup), lookup[np.clip(tokens, 0, len(lookup) - 1)], 255
+    )
+
+    mask = (np.uint64(1) << np.uint64(mask_bits)) - np.uint64(1)
+    unknown = codes == 255
+    found = []
+    last_start = len(tokens) - kmer + 1
+    for start in range(0, max(0, last_start), block):
+        stop = min(start + block, last_start)
+        width = stop - start
+        acc = np.zeros(width, np.uint32)
+        any_unknown = np.zeros(width, bool)
+        for offset in range(kmer):
+            piece = codes[start + offset : start + offset + width]
+            acc = (acc << np.uint32(2)) | np.where(
+                unknown[start + offset : start + offset + width], 0, piece
+            ).astype(np.uint32)
+            any_unknown |= unknown[start + offset : start + offset + width]
+        hashed = (
+            acc.astype(np.uint64) * np.uint64(CONTENT_HASH_MULTIPLIER)
+        ) >> np.uint64(24)
+        hit = ((hashed & mask) == 0) & ~any_unknown
+        found.append(np.nonzero(hit)[0].astype(np.int64) + start)
+    return np.concatenate(found) if found else np.zeros(0, np.int64)
+
+
+def content_anchors(
+    candidates: npt.ArrayLike,
+    sequence_length: int,
+    min_gap: int = CONTENT_MIN_GAP,
+    max_gap: int = CONTENT_MAX_GAP,
+) -> np.ndarray:
+    """Walk the candidates into anchors spaced between `min_gap` and `max_gap`.
+
+    The first anchor is position 0, which is the one boundary that is not content-defined. Where no
+    candidate falls within `max_gap` the chain cuts at `max_gap`; that cut is still a fixed distance
+    from a content-defined anchor, so it is shift-invariant too.
+    """
+    if not 1 <= min_gap <= max_gap:
+        raise ValueError(f"need 1 <= min_gap <= max_gap, got {min_gap=} and {max_gap=}")
+    candidates = np.asarray(candidates)
+    anchors = [0]
+    while True:
+        last = anchors[-1]
+        index = int(np.searchsorted(candidates, last + min_gap))
+        if index < len(candidates) and candidates[index] <= last + max_gap:
+            nxt = int(candidates[index])
+        else:
+            nxt = last + max_gap
+        if nxt >= sequence_length:
+            break
+        anchors.append(nxt)
+    return np.array(anchors, np.int64)
+
+
+def create_anchor_index_windows(
+    anchors: npt.ArrayLike,
+    sequence_length: int,
+    window_size: int,
+) -> np.ndarray:
+    """Index windows of `window_size` whose valid regions are the gaps between `anchors`.
+
+    Same (n, 4) contract as `create_index_windows`: [start, stop, v_start, v_stop], with the valid
+    regions mutually exclusive and collectively exhaustive over the sequence. Each window is centred
+    on its valid region, so the context dropped on each side is (window_size - gap) / 2; windows at
+    the sequence ends are shifted inwards instead, as the strided grid already does.
+    """
+    anchors = np.asarray(anchors, np.int64)
+    if anchors.ndim != 1 or len(anchors) == 0:
+        raise ValueError("anchors must be a non-empty 1-D array")
+    if anchors[0] != 0:
+        raise ValueError(f"the first anchor must be 0, got {anchors[0]}")
+    if np.any(np.diff(anchors) <= 0):
+        raise ValueError("anchors must be strictly increasing")
+    if anchors[-1] >= sequence_length:
+        raise ValueError(
+            f"anchors must lie before {sequence_length=}, got {anchors[-1]}"
+        )
+
+    v_starts = anchors
+    v_stops = np.append(anchors[1:], sequence_length)
+    gaps = v_stops - v_starts
+    if np.any(gaps > window_size):
+        worst = int(gaps.max())
+        raise ValueError(
+            f"a valid region of {worst} bp does not fit in {window_size=}; "
+            f"lower max_gap to at most window_size - 2 * the margin you want"
+        )
+
+    left = (window_size - gaps) // 2
+    starts = v_starts - left
+    # Shift windows that would fall off either end inwards, keeping every window the same size.
+    starts = np.clip(starts, 0, max(0, sequence_length - window_size))
+    starts = np.minimum(starts, v_starts)
+    starts = np.maximum(starts, v_stops - window_size)
+    starts = np.maximum(starts, 0)
+    return np.column_stack((starts, starts + window_size, v_starts, v_stops))
+
+
 def create_sequence_windows(
-    sequence: npt.ArrayLike, window_size: int, stride: int, pad_value: int = 0
+    sequence: npt.ArrayLike,
+    window_size: int,
+    stride: int,
+    pad_value: int = 0,
+    windows: npt.ArrayLike | None = None,
 ) -> Iterator[tuple[npt.ArrayLike, tuple[int, int], tuple[int, int]]]:
     """Create windows for mutually exclusive, collectively exhaustive operations on a sequence.
 
@@ -629,6 +781,8 @@ def create_sequence_windows(
         window_size: The size of the windows to create
         stride: The stride of the windows
         pad_value: The value to pad the sequence with
+        windows: Precomputed (n, 4) index windows, as returned by `create_index_windows` or
+            `create_anchor_index_windows`; when given, `stride` is unused
 
     Returns
     -------
@@ -648,7 +802,10 @@ def create_sequence_windows(
     pad = (window_size - sequence_length % window_size) % window_size
     # Windows that reach past the end are padded one at a time: padding the whole
     # sequence would copy it.
-    windows = create_index_windows(sequence_length + pad, window_size, stride)
+    if windows is None:
+        windows = create_index_windows(sequence_length + pad, window_size, stride)
+    else:
+        windows = np.asarray(windows)
     global_bounds, local_bounds = windows.T[:2], windows.T[2:]
     local_bounds = np.clip(local_bounds, *bounds)
     for start, stop, v_start, v_stop in zip(*global_bounds, *local_bounds):

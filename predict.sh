@@ -59,6 +59,17 @@ Options:
                                                 default all genes are kept and ReelProtein only
                                                 decides merges of adjacent gene fragments, so
                                                 ProtT5 runs only when there is a merge to decide.
+    --content-windows       Anchor the prediction windows to sequence CONTENT instead of to
+                                                coordinate 0, so the same DNA is decoded from the same
+                                                window whatever offset it sits at. Makes predictions
+                                                reproducible between assemblies and haplotypes.
+    --content-min-gap N     Smallest spacing (bp) between content anchors (default: 3072).
+    --content-max-gap N     Largest spacing (bp) between content anchors; a window keeps this
+                                                much and pads the rest as margin, so margin is
+                                                (window-size - gap)/2 (default: 6144, i.e. margin
+                                                1024-2560). Use 2048/4096 instead to keep the
+                                                margin at or above the 2048 of the coordinate grid,
+                                                at about 1.4x the GPU time.
     --clean-intermediates   Save disk space. Delete the sequence and interval files of a
                                                 chromosome once its predictions are decoded, and the
                                                 prediction files of all chromosomes once the final GFF
@@ -167,6 +178,11 @@ KEEP_PARTIAL="0"
 FILTER_UNMERGED="0"
 ALLOW_MISSING_PREDICTIONS="0"
 CLEAN_INTERMEDIATES="0"
+WINDOW_SIZE="8192"
+STRIDE="4096"
+CONTENT_WINDOWS=""
+CONTENT_MIN_GAP=""
+CONTENT_MAX_GAP=""
 MERGE_MAX_GAP="20000"
 MIN_INTRON_LENGTH="20"
 MIN_CODING_RUN_LENGTH="9"
@@ -196,6 +212,11 @@ while [[ $# -gt 0 ]]; do
     --filter-unmerged) FILTER_UNMERGED="1"; shift ;;
     --allow-missing-predictions) ALLOW_MISSING_PREDICTIONS="1"; shift ;;
     --clean-intermediates) CLEAN_INTERMEDIATES="1"; shift ;;
+    --window-size) WINDOW_SIZE="$2"; shift 2 ;;
+    --stride) STRIDE="$2"; shift 2 ;;
+    --content-windows) CONTENT_WINDOWS="1"; shift ;;
+    --content-min-gap) CONTENT_MIN_GAP="$2"; shift 2 ;;
+    --content-max-gap) CONTENT_MAX_GAP="$2"; shift 2 ;;
     --min-intron-length) MIN_INTRON_LENGTH="$2"; shift 2 ;;
     --min-coding-run-length) MIN_CODING_RUN_LENGTH="$2"; shift 2 ;;
     --exon-length-strictness) EXON_LENGTH_STRICTNESS="$2"; shift 2 ;;
@@ -1010,7 +1031,10 @@ run_prediction_manifest() {
         --species-id "$SPECIES_ID"
         --batch-size "$bs"
         --batch-size-cache "$BATCH_SIZE_STATE_DIR/batch_size_${key}.txt"
-        --dtype "$DTYPE" --window-size 8192 --stride 4096
+        --dtype "$DTYPE" --window-size "$WINDOW_SIZE" --stride "$STRIDE"
+        ${CONTENT_WINDOWS:+--content-windows}
+        ${CONTENT_MIN_GAP:+--content-min-gap "$CONTENT_MIN_GAP"}
+        ${CONTENT_MAX_GAP:+--content-max-gap "$CONTENT_MAX_GAP"}
     )
     echo "[worker $key] Loading model once for scaffold manifest $manifest"
     if [[ "$PREDICT_MODE" == "single" ]]; then
