@@ -70,6 +70,9 @@ Options:
                                                 1024-2560). Use 2048/4096 instead to keep the
                                                 margin at or above the 2048 of the coordinate grid,
                                                 at about 1.4x the GPU time.
+    --compute-batch-size N  Run the model on exactly N windows at a time, so the annotation
+                                                does not depend on -b (which is picked from free VRAM).
+                                                -b then only sets how many windows are queued.
     --clean-intermediates   Save disk space. Delete the sequence and interval files of a
                                                 chromosome once its predictions are decoded, and the
                                                 prediction files of all chromosomes once the final GFF
@@ -183,6 +186,7 @@ STRIDE="4096"
 CONTENT_WINDOWS=""
 CONTENT_MIN_GAP=""
 CONTENT_MAX_GAP=""
+COMPUTE_BATCH_SIZE=""
 MERGE_MAX_GAP="20000"
 MIN_INTRON_LENGTH="20"
 MIN_CODING_RUN_LENGTH="9"
@@ -217,6 +221,7 @@ while [[ $# -gt 0 ]]; do
     --content-windows) CONTENT_WINDOWS="1"; shift ;;
     --content-min-gap) CONTENT_MIN_GAP="$2"; shift 2 ;;
     --content-max-gap) CONTENT_MAX_GAP="$2"; shift 2 ;;
+    --compute-batch-size) COMPUTE_BATCH_SIZE="$2"; shift 2 ;;
     --min-intron-length) MIN_INTRON_LENGTH="$2"; shift 2 ;;
     --min-coding-run-length) MIN_CODING_RUN_LENGTH="$2"; shift 2 ;;
     --exon-length-strictness) EXON_LENGTH_STRICTNESS="$2"; shift 2 ;;
@@ -1035,6 +1040,7 @@ run_prediction_manifest() {
         ${CONTENT_WINDOWS:+--content-windows}
         ${CONTENT_MIN_GAP:+--content-min-gap "$CONTENT_MIN_GAP"}
         ${CONTENT_MAX_GAP:+--content-max-gap "$CONTENT_MAX_GAP"}
+        ${COMPUTE_BATCH_SIZE:+--compute-batch-size "$COMPUTE_BATCH_SIZE"}
     )
     echo "[worker $key] Loading model once for scaffold manifest $manifest"
     if [[ "$PREDICT_MODE" == "single" ]]; then
