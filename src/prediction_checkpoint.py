@@ -400,18 +400,28 @@ def pending_batches(
     world_size: int,
     batch_size: int,
     total_windows: int,
+    group: int = 1,
 ):
-    """Yield bounded batches of missing windows; IDs survive batch/GPU changes."""
+    """Yield bounded batches of missing windows; IDs survive batch/GPU changes.
+
+    With ``group`` above 1 every batch starts and ends on a multiple of it, and ranks are split
+    on multiples of it too. Inference then always sees the same windows together in the same
+    order, which is what keeps the logits independent of the batch size: the model packs a batch
+    into one sequence, so a window's neighbours change its arithmetic.
+    """
     if batch_size < 1 or not 0 <= rank < world_size:
         raise ValueError("Invalid prediction batch size or rank")
+    if group < 1:
+        raise ValueError("Invalid prediction group size")
     ranges = sorted(
         (r["window_start"], r["window_stop"]) for r in records if r["strand"] == strand
     )
     cursor = 0
     batch, ids = [], []
-    width, extra = divmod(total_windows, world_size)
-    first = rank * width + min(rank, extra)
-    stop = first + width + (rank < extra)
+    groups = -(-total_windows // group)
+    width, extra = divmod(groups, world_size)
+    first = (rank * width + min(rank, extra)) * group
+    stop = min(total_windows, first + (width + (rank < extra)) * group)
     # Ownership is recomputed after restart; receipts remain rank-independent.
     for index, window in enumerate(windows):
         while cursor < len(ranges) and ranges[cursor][1] <= index:
@@ -425,7 +435,7 @@ def pending_batches(
             continue
         batch.append(window)
         ids.append(index)
-        if len(batch) == batch_size:
+        if len(batch) >= batch_size and (index + 1) % group == 0:
             yield ids, batch
             batch, ids = [], []
     if batch:

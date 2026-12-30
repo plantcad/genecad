@@ -73,9 +73,9 @@ The installer selects native dependencies for the host architecture.
 | Requirement  | Minimum             | Recommended   | Notes                                                                  |
 |--------------|---------------------|---------------|------------------------------------------------------------------------|
 | OS           | Linux x86-64 or ARM64 | —           | See [GH200 setup](docs/tacc_vista.md) for ARM64 requirements             |
-| GPU          | NVIDIA Ampere/Ada/Hopper, ≥ 16 GB VRAM | A100 / H100 | e.g. RTX 3090/4090, RTX A6000 or RTX 6000 Ada. Older architectures (Turing, e.g. Quadro RTX 6000, T4; Volta, e.g. V100) are not supported (untested; the models run in bfloat16). FlashAttention 2 is installed automatically and must be importable, because the PlantCAD2 backbone code imports it. The GeneCAD head uses it on Ampere or newer GPUs and otherwise PyTorch SDPA attention (slower, results differ only by bfloat16 rounding; force it with `GENECAD_ATTENTION=sdpa`) |
-| CUDA         | 12.4                | 12.8          | Must match PyTorch 2.7.1 build                                         |
-| CUDA toolkit | 12.x (`nvcc`)       | 12.8          | Needed once at install to compile mamba-ssm/causal-conv1d; CUDA 13 is not supported. Not needed for containers |
+| GPU          | NVIDIA Ampere/Ada/Hopper/Blackwell, ≥ 16 GB VRAM | A100 / H100 | e.g. RTX 3090/4090, RTX A6000 or RTX 6000 Ada. Blackwell (B200/GB200, RTX PRO 6000) needs the installation below, which selects newer PyTorch and Mamba builds for it. Older architectures (Turing, e.g. Quadro RTX 6000, T4; Volta, e.g. V100) are not supported (untested; the models run in bfloat16). FlashAttention 2 is installed automatically and must be importable, because the PlantCAD2 backbone code imports it. The GeneCAD head uses it on Ampere or newer GPUs and otherwise PyTorch SDPA attention (slower, results differ only by bfloat16 rounding; force it with `GENECAD_ATTENTION=sdpa`) |
+| CUDA         | 12.4                | 12.8          | Must match the PyTorch build: 2.7.1, or 2.9.1 on Blackwell              |
+| CUDA toolkit | 12.x (`nvcc`)       | 12.8          | Needed once at install to compile mamba-ssm/causal-conv1d; CUDA 13 is not supported. Not needed for containers, or on Blackwell, where prebuilt wheels are used |
 | glibc        | 2.32                | —             | e.g. Ubuntu ≥ 22.04, RHEL/Rocky ≥ 9. Older systems (RHEL/Rocky 8): use the container image |
 | Python       | 3.12                | 3.12          | Managed automatically by `uv`                                          |
 | Disk         | ~20 GB free         | —             | Model weights cached in `~/.cache/huggingface`                         |
@@ -116,6 +116,15 @@ Docker/Singularity/Apptainer container images are available and may be useful wh
 **GH200 / ARM64:** load CUDA 12.8 and a compatible C++ compiler, then use the
 same installation command below. The first run compiles native CUDA extensions;
 subsequent installations reuse cached wheels. See [GH200 setup](docs/tacc_vista.md).
+
+**Blackwell (B200, RTX PRO 6000):** use the same installation command below;
+the installer reads the GPU's compute capability and installs PyTorch 2.9.1 with
+prebuilt mamba-ssm and causal-conv1d wheels, which are the ones carrying sm_100
+and sm_120 kernels. No CUDA toolkit is needed. Override the detection with
+`GENECAD_GPU_ARCH=blackwell` or `=default`; when installing from a source
+checkout with `uv sync`, select the `torch-blackwell` and `mamba-blackwell`
+extras instead of `torch` and `mamba`, or use the `-blackwell` container tags.
+Those wheels are x86-64 only; ARM Blackwell (GB200) is untested.
 
 > [!IMPORTANT]
 > Run installation and inference on an allocated GPU node when using an HPC.
@@ -388,8 +397,19 @@ of small scaffolds are no longer decoded one at a time. Set a number to override
 decoded in groups, one process per step for each group, because starting a step takes longer than decoding a small
 scaffold. If even one chromosome is estimated to exceed available RAM, the pipeline warns and runs one at a time;
 this does not guarantee it will fit. (Default: auto)
-* `--batch-size` `-b` - Inference batch size for GPU (Default is auto-scaled to GPU VRAM, at most 35)
-* `--gpus` `-g` - Comma-separated GPU indexes, or "all" for all visible GPUs (Default: 0).
+* `--batch-size` `-b` - How many windows are read per step on each GPU (Default is auto-scaled to GPU VRAM, at most 35).
+It does not change the predictions: the model always runs on groups of `--compute-batch-size` windows.
+* `--compute-batch-size` - How many windows the model runs at once (Default: 8). Windows are grouped by their position
+in the sequence, so the output does not depend on `--batch-size`, free VRAM, the number of GPUs or reruns. Needs about
+10 GB of GPU memory. Changing it changes the predictions slightly, so keep the default to compare runs.
+* `--content-windows` - Place the prediction windows by sequence content instead of counting them from the start of the
+chromosome, so the same DNA gets the same annotation wherever it sits in the assembly. About 20% faster than the
+default windows. `--content-min-gap` and `--content-max-gap` set the spacing of the window anchors (Default: 3072 and 6144).
+* `--gpus` `-g` - Comma-separated GPU indexes, or "all" for all visible GPUs (Default: 0, the first GPU only).
+Only one GPU is used unless you ask for more, so a run does not take GPUs that other jobs on a shared server are using.
+To use every GPU on the machine, pass `--gpus all`; to pick some, pass their indexes, e.g. `--gpus 0,1`.
+With several GPUs, chromosomes are split across them, or a single chromosome is split when there are more GPUs than
+chromosomes. The predictions are the same as on one GPU.
 When `CUDA_VISIBLE_DEVICES` is set by Slurm or a container, indexes refer to that list:
 with `CUDA_VISIBLE_DEVICES=2,3`, `--gpus 0` uses physical GPU 2 and `--gpus all` uses
 only GPUs 2 and 3. Prediction and protein refinement use the same selected devices.

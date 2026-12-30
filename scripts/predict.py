@@ -14,6 +14,11 @@ import json
 from src.atomic_io import atomic_output_path
 from src.config import WINDOW_SIZE
 from src.sequence import (
+    CONTENT_MAX_GAP,
+    CONTENT_MIN_GAP,
+    content_anchor_candidates,
+    content_anchors,
+    create_anchor_index_windows,
     create_sequence_windows,
     create_index_windows,
 )
@@ -34,6 +39,7 @@ from src.prediction_checkpoint import (
     PredictionResumeError,
 )
 from src.modeling import GeneClassifier, GeneClassifierConfig
+from src.kernel_pinning import pin_triton_kernels
 from src.dist import (
     barrier,
     destroy_process_group,
@@ -343,6 +349,68 @@ def load_seq_data(input_zarr: str, chromosome_id: str, species_id: str) -> xr.Da
 
 
 @torch.inference_mode()
+def _forward_logits(
+    input_ids: torch.Tensor,
+    window_ids: list[int],
+    base_model,
+    classifier,
+    compute_batch_size: int | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Token and feature logits for a batch of windows, as float32 numpy arrays.
+
+    GPU kernels pick their tiling and reduction order from the tensor shape, and floating-point
+    addition is not associative, so the same window gives slightly different logits when it is
+    run in a batch of 35 than in a batch of 12. In bfloat16 the difference is large enough to tip
+    near-tied decoding decisions, so the annotation depended on the batch size -- which predict.sh
+    picks from the free VRAM of whatever card it runs on.
+
+    Fixing only the SHAPE is not enough, and that mistake is worth not repeating: the model packs a
+    batch into one sequence (``ChunkLayer`` gathers the selected positions of the whole batch into
+    one contiguous run), so a window's output depends on WHICH windows share its group and in which
+    order, not just on how many. Groups are therefore cut on global window id -- group g is always
+    the windows with id in [g*K, (g+1)*K) -- which ``pending_batches`` keeps whole by aligning its
+    batches and its rank split to K. A group that is still short, which is only ever the last one of
+    a strand, is filled up with copies of its last window and those outputs are dropped.
+    None keeps the old behaviour of one forward pass per batch.
+    """
+    n = input_ids.shape[0]
+    if compute_batch_size is None:
+        bounds = [(0, n)]
+        step = n
+    else:
+        step = compute_batch_size
+        if step < 1:
+            raise ValueError(
+                f"compute_batch_size must be positive, got {compute_batch_size}"
+            )
+        if len(window_ids) != n:
+            raise ValueError(f"got {len(window_ids)} window ids for {n} windows")
+        bounds, start = [], 0
+        for i in range(1, n + 1):
+            if i == n or window_ids[i] // step != window_ids[i - 1] // step:
+                bounds.append((start, i))
+                start = i
+    token_parts, feature_parts = [], []
+    for lo, hi in bounds:
+        chunk = input_ids[lo:hi]
+        real = chunk.shape[0]
+        if real < step:
+            chunk = torch.cat([chunk, chunk[-1:].expand(step - real, -1)], dim=0)
+        inputs_embeds = None
+        if classifier.config.use_precomputed_base_encodings:
+            # pyrefly: ignore  # not-callable
+            inputs_embeds = base_model(input_ids=chunk).last_hidden_state
+            assert inputs_embeds.ndim == 3
+            assert inputs_embeds.shape[:2] == chunk.shape
+        # pyrefly: ignore  # not-callable
+        token_logits = classifier(input_ids=chunk, inputs_embeds=inputs_embeds)
+        feature_logits = classifier.aggregate_logits(token_logits)
+        token_parts.append(token_logits[:real].float().cpu().numpy())
+        feature_parts.append(feature_logits[:real].float().cpu().numpy())
+    return np.concatenate(token_parts, axis=0), np.concatenate(feature_parts, axis=0)
+
+
+@torch.inference_mode()
 def _predict_window_batch(
     window_batch,
     sequence_coordinates,
@@ -355,6 +423,8 @@ def _predict_window_batch(
     chromosome_id,
     model_checkpoint,
     model_path,
+    window_ids: list[int] | None = None,
+    compute_batch_size: int | None = None,
 ) -> xr.Dataset:
     token_class_names = classifier.config.token_class_names
     feature_class_names = classifier.config.token_entity_names_with_background()
@@ -368,33 +438,15 @@ def _predict_window_batch(
     input_ids = torch.tensor(input_ids, device=device)
     assert input_ids.shape == (current_batch_size, window_size)
 
-    # Generate embeddings, if necessary
-    inputs_embeds = None
-    if classifier.config.use_precomputed_base_encodings:
-        # pyrefly: ignore  # not-callable
-        inputs_embeds = base_model(input_ids=input_ids).last_hidden_state
-        assert inputs_embeds.ndim == 3
-        assert inputs_embeds.shape[:2] == (current_batch_size, window_size)
-
-    # Get predictions from classifier
-    # pyrefly: ignore  # not-callable
-    token_logits = classifier(input_ids=input_ids, inputs_embeds=inputs_embeds)
-    assert token_logits.shape == (
-        current_batch_size,
-        window_size,
-        num_token_classes,
+    token_logits, feature_logits = _forward_logits(
+        input_ids, window_ids, base_model, classifier, compute_batch_size
     )
-
-    # Aggregate token logits to entity/feature logits
-    feature_logits = classifier.aggregate_logits(token_logits)
+    assert token_logits.shape == (current_batch_size, window_size, num_token_classes)
     assert feature_logits.shape == (
         current_batch_size,
         window_size,
         num_feature_classes,
     )
-
-    token_logits = token_logits.float().cpu().numpy()
-    feature_logits = feature_logits.float().cpu().numpy()
 
     # Extract valid regions from the processed windows
     token_logits_arrays, feature_logits_arrays, sequence_coord_arrays = (
@@ -455,6 +507,28 @@ def _predict_window_batch(
     return result
 
 
+def base_token_ids(tokenizer: AutoTokenizer) -> tuple[int, ...]:
+    """Token ids of the four bases, for deciding which K-mers may host an anchor.
+
+    Tokenizers in this family differ in case (PlantCAD2 uses "A".."T", some others "a".."t") and in
+    where the ids sit, so look the letters up rather than assuming. Anything else -- unknown bases,
+    padding, specials -- is left out, so anchors never land in a run of Ns.
+    """
+    vocab = tokenizer.get_vocab()
+    ids = []
+    for base in ("a", "c", "g", "t"):
+        for spelling in (base.upper(), base):
+            if spelling in vocab:
+                ids.append(vocab[spelling])
+                break
+        else:
+            raise ValueError(
+                f"tokenizer has no token for base {base!r}; cannot place content-defined "
+                f"window anchors. Vocabulary: {sorted(vocab)}"
+            )
+    return tuple(sorted(ids))
+
+
 @torch.inference_mode()
 def _create_predictions(
     ds: xr.Dataset,
@@ -471,6 +545,10 @@ def _create_predictions(
     stride: int,
     device: str,
     tqdm_position: int | None,
+    content_windows: bool = False,
+    content_min_gap: int = CONTENT_MIN_GAP,
+    content_max_gap: int = CONTENT_MAX_GAP,
+    compute_batch_size: int | None = None,
 ) -> int:
     """Generate token and feature predictions in strided windows.
 
@@ -537,6 +615,13 @@ def _create_predictions(
 
     # Keep an OOM-reduced cap across strands and return it for the next scaffold.
     effective_batch_size = batch_size
+    # With a fixed compute group, every slice handed to the model must hold whole groups:
+    # a slice that ends inside a group pads that group, and padding changes the other rows
+    # of the group (PlantCAD2 runs packed). So the batch is rounded up to whole groups,
+    # and an OOM retry below shrinks it in whole groups too.
+    group = compute_batch_size or 1
+    if group > 1:
+        effective_batch_size = -(-batch_size // group) * group
 
     strands = ds.strand.values.tolist()
     assert set(strands) == {"positive", "negative"}
@@ -569,16 +654,44 @@ def _create_predictions(
             sequence_coordinates = flip(sequence_coordinates)
 
         # Generate window batches lazily; the padded strand remains in RAM.
-        padded_length = (
-            (len(sequence_input_ids) + window_size - 1) // window_size
-        ) * window_size
-        bounds = create_index_windows(padded_length, window_size, stride)
+        if content_windows:
+            # Anchor the grid to the sequence itself, so the window covering a stretch of DNA does
+            # not depend on where that stretch sits. Each strand is anchored separately because the
+            # negative strand has already been flipped above.
+            base_ids = base_token_ids(tokenizer)
+            candidates = content_anchor_candidates(
+                sequence_input_ids, valid_ids=base_ids
+            )
+            anchors = content_anchors(
+                candidates,
+                len(sequence_input_ids),
+                min_gap=content_min_gap,
+                max_gap=content_max_gap,
+            )
+            bounds = create_anchor_index_windows(
+                anchors, len(sequence_input_ids), window_size
+            )
+            logger.info(
+                "Content-defined windows: %d anchors, mean gap %.0f bp "
+                "(%d candidates, min_gap=%d, max_gap=%d)",
+                len(anchors),
+                np.diff(np.append(anchors, len(sequence_input_ids))).mean(),
+                len(candidates),
+                content_min_gap,
+                content_max_gap,
+            )
+        else:
+            padded_length = (
+                (len(sequence_input_ids) + window_size - 1) // window_size
+            ) * window_size
+            bounds = create_index_windows(padded_length, window_size, stride)
         total_windows = int(np.count_nonzero(bounds[:, 2] < len(sequence_input_ids)))
         windows = create_sequence_windows(
             sequence_input_ids,
             window_size=window_size,
             stride=stride,
             pad_value=pad_value,
+            windows=bounds if content_windows else None,
         )
         batches = pending_batches(
             windows,
@@ -588,6 +701,7 @@ def _create_predictions(
             world_size,
             effective_batch_size,
             total_windows,
+            group,
         )
         for window_ids, window_batch in tqdm.tqdm(
             batches,
@@ -613,11 +727,22 @@ def _create_predictions(
                         chromosome_id,
                         model_checkpoint,
                         model_path,
+                        ids,
+                        compute_batch_size,
                     )
                 except torch.cuda.OutOfMemoryError:
-                    if len(current) == 1:
+                    if len(current) <= group:
+                        if group > 1:
+                            logger.error(
+                                "CUDA OOM with one group of %d windows; a smaller group would "
+                                "change the predictions, so the run stops here. Free GPU memory "
+                                "or use a GPU with more memory.",
+                                group,
+                            )
                         raise
-                    effective_batch_size = max(1, len(current) * 4 // 5)
+                    effective_batch_size = max(
+                        group, len(current) * 4 // 5 // group * group
+                    )
                     logger.warning(
                         "CUDA OOM for %s/%s (%s); retrying uncommitted windows with batch=%d, keeping models loaded",
                         species_id,
@@ -774,6 +899,10 @@ def create_predictions(
     tqdm_position: int | None,
     show_dynamo_errors: bool,
     batch_size_cache: str | None = None,
+    content_windows: bool = False,
+    content_min_gap: int = CONTENT_MIN_GAP,
+    content_max_gap: int = CONTENT_MAX_GAP,
+    compute_batch_size: int | None = None,
 ):
     """Run the inference pipeline to generate logits for each genomic strand.
 
@@ -867,6 +996,11 @@ def create_predictions(
             dtype=dtype,
             device=device,
         )
+        # A fixed compute group fixes which windows share a forward pass; pinning the autotuned
+        # kernels fixes how that pass is computed. Both are needed for repeatable output.
+        if compute_batch_size is not None and str(device).startswith("cuda"):
+            for kernel, config in pin_triton_kernels().items():
+                logger.info("Pinned %s to %s", kernel, config)
 
         logger.info(
             "Model load completed in %.2fs; reusing this model for %d scaffold(s)",
@@ -913,6 +1047,20 @@ def create_predictions(
                                 "window_size": window_size,
                                 "stride": stride,
                                 "dtype": dtype,
+                                **(
+                                    {
+                                        "content_windows": True,
+                                        "content_min_gap": content_min_gap,
+                                        "content_max_gap": content_max_gap,
+                                    }
+                                    if content_windows
+                                    else {}
+                                ),
+                                **(
+                                    {"compute_batch_size": compute_batch_size}
+                                    if compute_batch_size is not None
+                                    else {}
+                                ),
                                 "torch": torch.__version__,
                             }
                             # Runs started by earlier versions hashed the input bytes.
@@ -941,6 +1089,10 @@ def create_predictions(
                         batch_size=batch_size,
                         window_size=window_size,
                         stride=stride,
+                        content_windows=content_windows,
+                        content_min_gap=content_min_gap,
+                        content_max_gap=content_max_gap,
+                        compute_batch_size=compute_batch_size,
                         device=device,
                         tqdm_position=tqdm_position,
                     )
@@ -1052,10 +1204,43 @@ def main():
     )
 
     parser.add_argument(
+        "--content-windows",
+        action="store_true",
+        help=(
+            "Anchor prediction windows to sequence content instead of to coordinate 0, so that "
+            "the same DNA is decoded from the same window at any offset. Ignores --stride."
+        ),
+    )
+    parser.add_argument(
+        "--content-min-gap",
+        type=int,
+        default=CONTENT_MIN_GAP,
+        help="Smallest region a content-defined window may decode",
+    )
+    parser.add_argument(
+        "--content-max-gap",
+        type=int,
+        default=CONTENT_MAX_GAP,
+        help=(
+            "Largest region a content-defined window may decode; must leave the margin you want, "
+            "i.e. at most window_size - 2 * margin"
+        ),
+    )
+
+    parser.add_argument(
         "--batch-size",
         type=int,
         default=16,
         help="Batch size for inference. Default 16.",
+    )
+    parser.add_argument(
+        "--compute-batch-size",
+        type=int,
+        default=None,
+        help=(
+            "Run the model on exactly this many windows at a time, padding the last group, so the "
+            "output does not depend on --batch-size. Default: off."
+        ),
     )
     parser.add_argument(
         "--batch-size-cache",
@@ -1129,6 +1314,10 @@ def main():
             tqdm_position=args.tqdm_position,
             show_dynamo_errors=args.show_dynamo_errors,
             batch_size_cache=args.batch_size_cache,
+            content_windows=args.content_windows,
+            content_min_gap=args.content_min_gap,
+            content_max_gap=args.content_max_gap,
+            compute_batch_size=args.compute_batch_size,
         )
     else:
         warmup_triton(
