@@ -119,8 +119,10 @@ Options:
                                                 (default: auto)
   -b, --batch-size N    Inference batch size per GPU (default: auto — scaled to GPU VRAM)
   -g, --gpus LIST       Comma-separated GPU IDs to use, or 'all' for all available GPUs.
-                        Chromosomes are distributed across GPUs in parallel.
-                        (default: 0 — single GPU, sequential)
+                        Chromosomes are distributed across GPUs in parallel. The
+                        predictions are the same as on one GPU.
+                        (default: 0 — the first GPU only; pass --gpus all to use
+                        every GPU on the machine)
   --launcher CMD        Custom entrypoint command to launch predict.py (e.g. a torchrun wrapper).
                         If set, overrides the automatic launcher.
                         Multi-process launchers must provide RANK, WORLD_SIZE and LOCAL_RANK.

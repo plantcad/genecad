@@ -397,8 +397,19 @@ of small scaffolds are no longer decoded one at a time. Set a number to override
 decoded in groups, one process per step for each group, because starting a step takes longer than decoding a small
 scaffold. If even one chromosome is estimated to exceed available RAM, the pipeline warns and runs one at a time;
 this does not guarantee it will fit. (Default: auto)
-* `--batch-size` `-b` - Inference batch size for GPU (Default is auto-scaled to GPU VRAM, at most 35)
-* `--gpus` `-g` - Comma-separated GPU indexes, or "all" for all visible GPUs (Default: 0).
+* `--batch-size` `-b` - How many windows are read per step on each GPU (Default is auto-scaled to GPU VRAM, at most 35).
+It does not change the predictions: the model always runs on groups of `--compute-batch-size` windows.
+* `--compute-batch-size` - How many windows the model runs at once (Default: 8). Windows are grouped by their position
+in the sequence, so the output does not depend on `--batch-size`, free VRAM, the number of GPUs or reruns. Needs about
+10 GB of GPU memory. Changing it changes the predictions slightly, so keep the default to compare runs.
+* `--content-windows` - Place the prediction windows by sequence content instead of counting them from the start of the
+chromosome, so the same DNA gets the same annotation wherever it sits in the assembly. About 20% faster than the
+default windows. `--content-min-gap` and `--content-max-gap` set the spacing of the window anchors (Default: 3072 and 6144).
+* `--gpus` `-g` - Comma-separated GPU indexes, or "all" for all visible GPUs (Default: 0, the first GPU only).
+Only one GPU is used unless you ask for more, so a run does not take GPUs that other jobs on a shared server are using.
+To use every GPU on the machine, pass `--gpus all`; to pick some, pass their indexes, e.g. `--gpus 0,1`.
+With several GPUs, chromosomes are split across them, or a single chromosome is split when there are more GPUs than
+chromosomes. The predictions are the same as on one GPU.
 When `CUDA_VISIBLE_DEVICES` is set by Slurm or a container, indexes refer to that list:
 with `CUDA_VISIBLE_DEVICES=2,3`, `--gpus 0` uses physical GPU 2 and `--gpus all` uses
 only GPUs 2 and 3. Prediction and protein refinement use the same selected devices.
